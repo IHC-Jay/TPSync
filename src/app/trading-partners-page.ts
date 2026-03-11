@@ -1,5 +1,6 @@
 import { ChangeDetectorRef, Component } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { FormsModule } from '@angular/forms';
 import { HttpClient } from '@angular/common/http';
 import { Router } from '@angular/router';
 import { firstValueFrom, TimeoutError } from 'rxjs';
@@ -21,6 +22,7 @@ type TradingPartnersNavState = {
 };
 
 type TableKey = 'TradingPartner' | 'TPIDS' | 'TRADELINKS' | 'TRANSACTIONTYPES';
+type SinceFilterMode = 'both' | 'created' | 'lastmod';
 
 type TableCacheEntry = {
   rows: Record<string, unknown>[];
@@ -31,7 +33,7 @@ type TableCacheEntry = {
 
 @Component({
   selector: 'app-trading-partners-page',
-  imports: [CommonModule],
+  imports: [CommonModule, FormsModule],
   templateUrl: './trading-partners-page.html',
   styleUrl: './trading-partners-page.css'
 })
@@ -58,6 +60,8 @@ export class TradingPartnersPageComponent {
   syncPopupLines: string[] = [];
 
   selectedTable: TableKey = 'TradingPartner';
+  useHardcodedRouting = true; // Default to Yes
+  sinceFilterMode: SinceFilterMode = 'both';
   readonly tableOptions: Array<{ key: TableKey; label: string }> = [
     { key: 'TradingPartner', label: 'TradingPartner' },
     { key: 'TPIDS', label: 'TPIDS' },
@@ -87,6 +91,44 @@ export class TradingPartnersPageComponent {
 
   get hasSqlUsed(): boolean {
     return this.resultLabel.length > 0;
+  }
+
+  get sqlWhereClauseDatetime(): string | null {
+    // Extract the actual local datetime used in the SQL WHERE clause
+    // SQL format: WHERE CreatedDtTM >= '2026-03-11 14:57:55' OR ...
+    if (!this.sqlUsed) return null;
+
+    const match = this.sqlUsed.match(/WHERE\s+CreatedDtTM\s*>=\s*'([^']+)'/i);
+    return match ? match[1] : null;
+  }
+
+  get sqlWhereClauseText(): string | null {
+    const since = this.sqlWhereClauseDatetime;
+    if (!since) {
+      return null;
+    }
+
+    if (this.sinceFilterMode === 'created') {
+      return `CreatedDtTM >= ${since}`;
+    }
+
+    if (this.sinceFilterMode === 'lastmod') {
+      return `LastmodDtTM >= ${since} AND (CreatedDtTM IS NULL OR CreatedDtTM != LastmodDtTM)`;
+    }
+
+    return `CreatedDtTM >= ${since} OR LastmodDtTM >= ${since}`;
+  }
+
+  get syncDirectionLabel(): string {
+    const destination = this.destinationServerPort?.trim() || 'unknown-destination';
+    const source = this.sourceServerPort?.trim() || this.serverPort?.trim() || 'unknown-source';
+    const destinationNs = this.destinationNamespace?.trim() || 'unknown-destination-namespace';
+    const sourceNs = this.namespace?.trim() || 'unknown-source-namespace';
+    const label = `${sourceNs}@${source} -> ${destinationNs}@${destination}`;
+    if (this.rows.length === 0) {
+      return `${label} - No sync needed`;
+    }
+    return label;
   }
 
   get totalPages(): number {
@@ -196,6 +238,23 @@ export class TradingPartnersPageComponent {
     this.currentPage = 1;
   }
 
+  async onSinceFilterModeChange(nextMode: string): Promise<void> {
+    const mode = nextMode === 'created' || nextMode === 'lastmod' || nextMode === 'both'
+      ? (nextMode as SinceFilterMode)
+      : null;
+
+    if (!mode || mode === this.sinceFilterMode) {
+      return;
+    }
+
+    this.sinceFilterMode = mode;
+    this.currentPage = 1;
+    this.loadError = '';
+    this.syncStatus = '';
+    delete this.tableCache[this.selectedTable];
+    await this.loadTable(this.selectedTable);
+  }
+
   nextPage(): void {
     if (this.currentPage < this.totalPages) {
       this.currentPage += 1;
@@ -231,7 +290,9 @@ export class TradingPartnersPageComponent {
             destinationServerPort: this.destinationServerPort,
             destinationNamespace: this.destinationNamespace,
             tableName: this.selectedTable,
-            sourceTimezoneOffsetMinutes: new Date().getTimezoneOffset()
+            sourceTimezoneOffsetMinutes: new Date().getTimezoneOffset(),
+            sinceFilterMode: this.sinceFilterMode,
+            useHardcodedRouting: this.useHardcodedRouting
           })
           .pipe(timeout(this.syncRequestTimeoutMs))
       );
@@ -250,6 +311,9 @@ export class TradingPartnersPageComponent {
       this.showSyncSummaryPopup(payload, Math.round(performance.now() - clickStartedAt));
 
       this.lastRunByTable[this.selectedTable] = payload?.lastRunAt ?? null;
+
+      // Reload table with new sync time
+      await this.loadTable(this.selectedTable);
     } catch (error) {
       const isTimeout = error instanceof TimeoutError
         || (error instanceof Error && /timeout has occurred/i.test(error.message));
@@ -321,6 +385,11 @@ export class TradingPartnersPageComponent {
     this.showSyncPopup = false;
   }
 
+  logout(): void {
+    sessionStorage.removeItem('tpManageSync.tradingPartners');
+    this.router.navigate(['']);
+  }
+
   private formatSummaryLine(label: string, summary: any): string {
     if (!summary || typeof summary !== 'object') {
       return `${label}: no summary`;
@@ -368,6 +437,7 @@ export class TradingPartnersPageComponent {
             destinationNamespace: this.destinationNamespace,
             sourceTimezoneOffsetMinutes: new Date().getTimezoneOffset(),
             sinceLastRunAt: this.lastRunByTable[table] || undefined,
+            sinceFilterMode: this.sinceFilterMode,
             limit: 100
           })
           .pipe(timeout(this.requestTimeoutMs))

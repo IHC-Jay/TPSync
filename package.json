@@ -4,7 +4,7 @@
   "scripts": {
     "ng": "ng",
     "start": "ng serve",
-    "api": "node server/index.js",
+    "api": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"$conn = Get-NetTCPConnection -LocalPort 3100 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($conn) { Stop-Process -Id $conn.OwningProcess -Force }; dotnet run --project 'server-dotnet/TpManageSync.Api/TpManageSync.Api.csproj'\"",
     "dev": "concurrently \"npm run api\" \"npm run start\"",
     "build": "ng build",
     "watch": "ng build --watch --configuration development",
@@ -19,9 +19,6 @@
     "@angular/forms": "^21.2.0",
     "@angular/platform-browser": "^21.2.0",
     "@angular/router": "^21.2.0",
-    "@intersystems/intersystems-iris-native": "^2.0.3",
-    "cors": "^2.8.5",
-    "express": "^5.1.0",
     "rxjs": "~7.8.0",
     "tslib": "^2.3.0"
   },

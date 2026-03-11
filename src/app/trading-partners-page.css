@@ -98,6 +98,32 @@
   cursor: not-allowed;
 }
 
+.header-actions {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.logout-btn {
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #dc2626;
+  padding: 0.5rem 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.logout-btn:hover {
+  background-color: #fee2e2;
+  color: #991b1b;
+}
+
+.logout-btn:active {
+  opacity: 0.8;
+}
+
 .controls-row {
   margin-top: 0.85rem;
   display: flex;
@@ -122,7 +148,7 @@
 
 h1 {
   margin: 0;
-  font-size: 1.4rem;
+  font-size: 1.1rem;
 }
 
 
@@ -199,7 +225,7 @@ h1 {
 }
 
 .legend-both {
-  background: #fbcfe8;
+  background: #d1d5db;
 }
 
 .table-wrap {
@@ -234,7 +260,7 @@ tr.row-match-lastmod td {
 }
 
 tr.row-match-both td {
-  background: #fbcfe8;
+  background: #d1d5db;
 }
 
 th {
@@ -266,4 +292,53 @@ th {
 .pagination-row button:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.routing-fieldset {
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem;
+  margin-left: auto;
+  background: #f9fafb;
+}
+
+.filter-fieldset {
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem;
+  background: #f9fafb;
+}
+
+.routing-fieldset legend {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #374151;
+  margin: 0;
+  padding: 0 0.25rem;
+}
+
+.filter-fieldset legend {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #374151;
+  margin: 0;
+  padding: 0 0.25rem;
+}
+
+.radio-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  color: #374151;
+  font-weight: normal;
+  cursor: pointer;
+  margin-right: 0.5rem;
+  user-select: none;
+}
+
+.radio-label input[type="radio"] {
+  cursor: pointer;
+  width: 1rem;
+  height: 1rem;
 }

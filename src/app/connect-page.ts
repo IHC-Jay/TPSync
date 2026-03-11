@@ -44,13 +44,20 @@ export class ConnectPageComponent {
 
     return this.withClientTimeout(
       (async () => {
-        const response = await fetch(`http://localhost:3100${path}`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify(body)
-        });
+        let response: Response;
+        try {
+          response = await fetch(`http://localhost:3100${path}`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify(body)
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          console.error('[UI][API] Network request failed', { path, message });
+          throw new Error('API offline: cannot reach http://localhost:3100. Start the backend API and try again.');
+        }
 
         const payload = await response.json().catch(() => null);
         const durationMs = Math.round(performance.now() - startedAt);
@@ -119,6 +126,10 @@ export class ConnectPageComponent {
       const tradingPartnerLastRun = typeof lastRunByTable?.TradingPartner === 'string'
         ? lastRunByTable.TradingPartner
         : undefined;
+      console.log('[UI] Baseline lastRunByTable', { lastRunByTable });
+      console.log('[UI] TradingPartner baseline for /api/connect', {
+        sinceLastRunAt: tradingPartnerLastRun ?? '<undefined>'
+      });
 
       const data = await this.postApi('/api/connect', {
         ...requestPayload,

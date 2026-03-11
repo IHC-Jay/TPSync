@@ -12,6 +12,24 @@ ng serve
 
 Once the server is running, open your browser and navigate to `http://localhost:4200/`. The application will automatically reload whenever you modify any of the source files.
 
+## API backend (.NET)
+
+This app uses a .NET API for IRIS connectivity and sync operations.
+
+To start only the API backend:
+
+```bash
+npm run api
+```
+
+To run both Angular and the API together:
+
+```bash
+npm run dev
+```
+
+The API listens on `http://localhost:3100` by default.
+
 ## Code scaffolding
 
 Angular CLI includes powerful code scaffolding tools. To generate a new component, run:

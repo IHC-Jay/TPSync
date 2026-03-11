@@ -16,10 +16,10 @@
 
   <section class="card" aria-labelledby="trading-partners-title">
     <div class="header-row">
-      <h1 id="trading-partners-title">Sync Trading Partners Data</h1>
-      <button type="button" class="sync-btn" (click)="syncSelectedTable()" [disabled]="isLoading || isSyncing">
-        {{ isSyncing ? 'Syncing...' : 'Sync' }}
-      </button>
+      <h1 id="trading-partners-title">Sync Trading Partners Data ({{ syncDirectionLabel }})</h1>
+      <div class="header-actions">
+        <button type="button" class="logout-btn" (click)="logout()">Logout</button>
+      </div>
     </div>
 
     <div class="controls-row">
@@ -45,6 +45,57 @@
           <option [value]="size.toString()">{{ size }}</option>
         }
       </select>
+
+      @if (rows.length > 0) {
+      <fieldset class="routing-fieldset">
+        <legend>TRADELINKS Routing:</legend>
+        <label class="radio-label">
+          <input type="radio" name="routing" [value]="true" [(ngModel)]="useHardcodedRouting" />
+          Hardcode to "BitBucket"
+        </label>
+        <label class="radio-label">
+          <input type="radio" name="routing" [value]="false" [(ngModel)]="useHardcodedRouting" />
+          Copy from Source
+        </label>
+        <button type="button" class="sync-btn" (click)="syncSelectedTable()" [disabled]="isLoading || isSyncing">
+          {{ isSyncing ? 'Syncing...' : 'Sync' }}
+        </button>
+      </fieldset>
+      }
+
+      <fieldset class="filter-fieldset">
+        <legend>Since Filter:</legend>
+        <label class="radio-label">
+          <input
+            type="radio"
+            name="sinceFilterMode"
+            value="created"
+            [checked]="sinceFilterMode === 'created'"
+            (change)="onSinceFilterModeChange('created')"
+          />
+          Created only
+        </label>
+        <label class="radio-label">
+          <input
+            type="radio"
+            name="sinceFilterMode"
+            value="lastmod"
+            [checked]="sinceFilterMode === 'lastmod'"
+            (change)="onSinceFilterModeChange('lastmod')"
+          />
+          Lastmod only
+        </label>
+        <label class="radio-label">
+          <input
+            type="radio"
+            name="sinceFilterMode"
+            value="both"
+            [checked]="sinceFilterMode === 'both'"
+            (change)="onSinceFilterModeChange('both')"
+          />
+          Created OR Lastmod
+        </label>
+      </fieldset>
     </div>
 
     @if (loadError) {
@@ -60,7 +111,14 @@
     }
 
     @if (!isLoading && rows.length === 0) {
-      <p class="empty">No rows available. Connect again to load data.</p>
+      <p class="empty">
+        No rows available.
+        @if (sqlWhereClauseText) {
+          WHERE clause used: {{ sqlWhereClauseText }}
+        } @else {
+          Connect again to load data.
+        }
+      </p>
     } @else {
       @if (hasSqlUsed) {
         <p class="table-label">SQL: {{ resultLabel }}</p>
