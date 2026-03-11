@@ -453,6 +453,15 @@ app.post('/api/sync-last-run', async (req, res) => {
     res,
     '/api/sync-last-run',
     async ({ sourceIris, destinationIris, sourceNamespace, destinationNamespace, sourceTarget, requestId }) => {
+      const syncFlowStartedAt = Date.now();
+      const stageDurationsMs = {};
+      const measureStage = async (label, action) => {
+        const startedAt = Date.now();
+        const result = await action();
+        stageDurationsMs[label] = Date.now() - startedAt;
+        return result;
+      };
+
       const tableName = typeof req.body?.tableName === 'string' ? req.body.tableName.trim() : '';
       const sourceTimezoneOffsetMinutes = Number(req.body?.sourceTimezoneOffsetMinutes ?? 0);
       const allowedTables = ['TradingPartner', 'TPIDS', 'TRADELINKS', 'TRANSACTIONTYPES'];
@@ -473,8 +482,10 @@ app.post('/api/sync-last-run', async (req, res) => {
 
       let tradingPartnerSync;
       let tpidsCascadeSync;
+      let tpidsDirectSync;
       let transactionTypesCascadeSync;
       let tradelinksCascadeSync;
+      let tradelinksDirectSync;
       let sourceToDestinationIdMap = {};
       let sourceToDestinationTpidsIdMap = {};
       let sourceToDestinationTransactionTypesIdMap = {};
@@ -510,7 +521,12 @@ app.post('/api/sync-last-run', async (req, res) => {
           return null;
         }
 
-        const destinationLookupSql = `SELECT TOP 1 %ID AS ID FROM IHC_TPManage.TPIDS WHERE TPID = ${toSqlLiteralForWhere(sourceRow.TPID)}`;
+        // Special mapping for destination LINKS FKs.
+        const destinationTpid = sourceRow.TPID === 'HT001015-001'
+          ? 'HT001015-004'
+          : sourceRow.TPID;
+
+        const destinationLookupSql = `SELECT TOP 1 %ID AS ID FROM IHC_TPManage.TPIDS WHERE TPID = ${toSqlLiteralForWhere(destinationTpid)}`;
         const { rows: destinationRows } = await queryRowsByColumns({
           iris: destinationIris,
           sqlText: destinationLookupSql,
@@ -529,6 +545,7 @@ app.post('/api/sync-last-run', async (req, res) => {
         if (destinationId != null) {
           sourceToDestinationTpidsIdMap[String(sourceRow.ID)] = destinationId;
           sourceToDestinationTpidsIdMap[String(sourceRow.TPID)] = destinationId;
+          sourceToDestinationTpidsIdMap[String(destinationTpid)] = destinationId;
           sourceToDestinationTpidsIdMap[referenceKey] = destinationId;
           return destinationId;
         }
@@ -684,18 +701,20 @@ app.post('/api/sync-last-run', async (req, res) => {
           operation: 'TradingPartner'
         });
 
-        tradingPartnerSync = await syncTradingPartnersForTpids({
-          sourceIris,
-          destinationIris,
-          sinceLastRunAt: tradingPartnerBaseline || undefined,
-          timezoneOffsetMinutes: sourceTimezoneOffsetMinutes,
-          timeoutMs: connectTimeoutMs,
-          connectionInfo: {
-            host: sourceTarget?.host,
-            port: sourceTarget?.port,
-            namespace: sourceNamespace
-          }
-        });
+        tradingPartnerSync = await measureStage('tradingPartnerSync', async () =>
+          syncTradingPartnersForTpids({
+            sourceIris,
+            destinationIris,
+            sinceLastRunAt: tradingPartnerBaseline || undefined,
+            timezoneOffsetMinutes: sourceTimezoneOffsetMinutes,
+            timeoutMs: connectTimeoutMs,
+            connectionInfo: {
+              host: sourceTarget?.host,
+              port: sourceTarget?.port,
+              namespace: sourceNamespace
+            }
+          })
+        );
 
         sourceToDestinationIdMap = {
           ...(tradingPartnerSync?.sourceToDestinationIdMap || {})
@@ -743,7 +762,7 @@ app.post('/api/sync-last-run', async (req, res) => {
           operation: 'TPIDS'
         });
 
-        tpidsCascadeSync = await syncRowsByTable({
+        tpidsCascadeSync = await measureStage('tpidsCascadeSync', async () => syncRowsByTable({
           sourceIris,
           destinationIris,
           tableName: 'TPIDS',
@@ -759,12 +778,35 @@ app.post('/api/sync-last-run', async (req, res) => {
           ignoreSinceLastRunAt: true,
           sourceParentKeyColumn: 'TPFK',
           sourceParentIds
-        });
+        }));
         console.log(`[FLOW][${requestId}] TPIDS cascade sync complete`, {
           processed: tpidsCascadeSync?.processed,
           inserted: tpidsCascadeSync?.inserted,
           updated: tpidsCascadeSync?.updated,
           skipped: tpidsCascadeSync?.skipped
+        });
+
+        // Second pass: capture TPIDS changes not driven by TradingPartner updates.
+        tpidsDirectSync = await measureStage('tpidsDirectSync', async () => syncRowsByTable({
+          sourceIris,
+          destinationIris,
+          tableName: 'TPIDS',
+          sinceLastRunAt: tpidsBaseline || undefined,
+          timezoneOffsetMinutes: sourceTimezoneOffsetMinutes,
+          timeoutMs: connectTimeoutMs,
+          connectionInfo: {
+            host: sourceTarget?.host,
+            port: sourceTarget?.port,
+            namespace: sourceNamespace
+          },
+          transformRow: remapTpidsRow,
+          skipUpsertKeys: tpidsCascadeSync?.upsertKeys
+        }));
+        console.log(`[FLOW][${requestId}] TPIDS direct sync complete`, {
+          processed: tpidsDirectSync?.processed,
+          inserted: tpidsDirectSync?.inserted,
+          updated: tpidsDirectSync?.updated,
+          skipped: tpidsDirectSync?.skipped
         });
 
         sourceToDestinationTpidsIdMap = await buildSourceToDestinationIdMapByKeys({
@@ -787,7 +829,7 @@ app.post('/api/sync-last-run', async (req, res) => {
           operation: 'TRANSACTIONTYPES'
         });
 
-        transactionTypesCascadeSync = await syncRowsByTable({
+        transactionTypesCascadeSync = await measureStage('transactionTypesCascadeSync', async () => syncRowsByTable({
           sourceIris,
           destinationIris,
           tableName: 'TRANSACTIONTYPES',
@@ -800,7 +842,7 @@ app.post('/api/sync-last-run', async (req, res) => {
             namespace: sourceNamespace
           },
           ignoreSinceLastRunAt: true
-        });
+        }));
 
         sourceToDestinationTransactionTypesIdMap = await buildSourceToDestinationIdMapByKeys({
           sourceIris,
@@ -842,7 +884,7 @@ app.post('/api/sync-last-run', async (req, res) => {
           ? `GsReceiverId IN (${sourceTpidsIds.map(toSqlLiteralForWhere).join(', ')}) OR GsSenderId IN (${sourceTpidsIds.map(toSqlLiteralForWhere).join(', ')}) OR IsaReceiverId IN (${sourceTpidsIds.map(toSqlLiteralForWhere).join(', ')}) OR IsaSenderId IN (${sourceTpidsIds.map(toSqlLiteralForWhere).join(', ')})`
           : '1 = 0';
 
-        tradelinksCascadeSync = await syncRowsByTable({
+        tradelinksCascadeSync = await measureStage('tradelinksCascadeSync', async () => syncRowsByTable({
           sourceIris,
           destinationIris,
           tableName: 'TRADELINKS',
@@ -859,12 +901,41 @@ app.post('/api/sync-last-run', async (req, res) => {
           sourceWhereClause: tradelinksWhereClause,
           logSourceRows: true,
           requestId
-        });
+        }));
         console.log(`[FLOW][${requestId}] TRADELINKS cascade sync complete`, {
           processed: tradelinksCascadeSync?.processed,
           inserted: tradelinksCascadeSync?.inserted,
           updated: tradelinksCascadeSync?.updated,
           skipped: tradelinksCascadeSync?.skipped
+        });
+
+        // Second pass: capture TRADELINKS changes not driven by TradingPartner updates.
+        const tradelinksBaseline = getTpSyncLastRunAtGlobal(destinationIris, {
+          namespace: destinationNamespace,
+          operation: 'TRADELINKS'
+        });
+        tradelinksDirectSync = await measureStage('tradelinksDirectSync', async () => syncRowsByTable({
+          sourceIris,
+          destinationIris,
+          tableName: 'TRADELINKS',
+          sinceLastRunAt: tradelinksBaseline || undefined,
+          timezoneOffsetMinutes: sourceTimezoneOffsetMinutes,
+          timeoutMs: connectTimeoutMs,
+          connectionInfo: {
+            host: sourceTarget?.host,
+            port: sourceTarget?.port,
+            namespace: sourceNamespace
+          },
+          transformRow: remapTradeLinksRow,
+          skipUpsertKeys: tradelinksCascadeSync?.upsertKeys,
+          logSourceRows: true,
+          requestId
+        }));
+        console.log(`[FLOW][${requestId}] TRADELINKS direct sync complete`, {
+          processed: tradelinksDirectSync?.processed,
+          inserted: tradelinksDirectSync?.inserted,
+          updated: tradelinksDirectSync?.updated,
+          skipped: tradelinksDirectSync?.skipped
         });
       } else {
         const sourceParentIds = Object.keys(sourceToDestinationIdMap);
@@ -980,7 +1051,7 @@ app.post('/api/sync-last-run', async (req, res) => {
 
         }
 
-        rowSync = await syncRowsByTable({
+        rowSync = await measureStage(`${tableName}Sync`, async () => syncRowsByTable({
           sourceIris,
           destinationIris,
           tableName,
@@ -1001,7 +1072,7 @@ app.post('/api/sync-last-run', async (req, res) => {
           sourceWhereClause: tableName === 'TRADELINKS' ? directTradelinksWhereClause : undefined,
           logSourceRows: tableName === 'TRADELINKS',
           requestId
-        });
+        }));
 
         if (tableName === 'TradingPartner') {
           console.log(`[FLOW][${requestId}] TradingPartner sync complete`, {
@@ -1031,12 +1102,12 @@ app.post('/api/sync-last-run', async (req, res) => {
         }
       }
 
-      const { copiedEntries } = syncTpSyncTimeGlobal({
+      const { copiedEntries } = await measureStage('syncGlobalCopy', async () => syncTpSyncTimeGlobal({
         sourceIris,
         destinationIris,
         sourceNamespace,
         destinationNamespace
-      });
+      }));
 
       const lastRunAt = getTpSyncLastRunAtGlobal(destinationIris, {
         namespace: destinationNamespace,
@@ -1046,6 +1117,8 @@ app.post('/api/sync-last-run', async (req, res) => {
       return {
         ok: true,
         tableName,
+        totalSyncDurationMs: Date.now() - syncFlowStartedAt,
+        stageDurationsMs,
         baselineLastRunAt: baselineLastRunAt || null,
         sourceSql: rowSync.sourceSql,
         processed: rowSync.processed,
@@ -1055,13 +1128,15 @@ app.post('/api/sync-last-run', async (req, res) => {
         skipped: rowSync.skipped,
         tradingPartnerSync,
         tpidsCascadeSync,
+        tpidsDirectSync,
         transactionTypesCascadeSync,
         tradelinksCascadeSync,
+        tradelinksDirectSync,
         copiedEntries,
         lastRunAt: lastRunAt || null,
         message: lastRunAt
-          ? `Sync complete for ${tableName}. Inserted: ${rowSync.inserted}, Updated: ${rowSync.updated}, Inserted on missing update: ${rowSync.insertedOnMissingUpdate}, Skipped: ${rowSync.skipped}.${tableName === 'TPIDS' && tradingPartnerSync ? ` TradingPartner pre-sync -> Inserted: ${tradingPartnerSync.inserted}, Updated: ${tradingPartnerSync.updated}, Inserted on missing update: ${tradingPartnerSync.insertedOnMissingUpdate}, Skipped: ${tradingPartnerSync.skipped}.` : ''}${tableName === 'TradingPartner' && tpidsCascadeSync ? ` TPIDS cascade sync -> Inserted: ${tpidsCascadeSync.inserted}, Updated: ${tpidsCascadeSync.updated}, Inserted on missing update: ${tpidsCascadeSync.insertedOnMissingUpdate}, Skipped: ${tpidsCascadeSync.skipped}.` : ''}${tableName === 'TradingPartner' && tradelinksCascadeSync ? ` TRADELINKS cascade sync -> Inserted: ${tradelinksCascadeSync.inserted}, Updated: ${tradelinksCascadeSync.updated}, Inserted on missing update: ${tradelinksCascadeSync.insertedOnMissingUpdate}, Skipped: ${tradelinksCascadeSync.skipped}.` : ''} LastRunAt: ${lastRunAt}`
-          : `Sync complete for ${tableName}. Inserted: ${rowSync.inserted}, Updated: ${rowSync.updated}, Inserted on missing update: ${rowSync.insertedOnMissingUpdate}, Skipped: ${rowSync.skipped}.${tableName === 'TPIDS' && tradingPartnerSync ? ` TradingPartner pre-sync -> Inserted: ${tradingPartnerSync.inserted}, Updated: ${tradingPartnerSync.updated}, Inserted on missing update: ${tradingPartnerSync.insertedOnMissingUpdate}, Skipped: ${tradingPartnerSync.skipped}.` : ''}${tableName === 'TradingPartner' && tpidsCascadeSync ? ` TPIDS cascade sync -> Inserted: ${tpidsCascadeSync.inserted}, Updated: ${tpidsCascadeSync.updated}, Inserted on missing update: ${tpidsCascadeSync.insertedOnMissingUpdate}, Skipped: ${tpidsCascadeSync.skipped}.` : ''}${tableName === 'TradingPartner' && tradelinksCascadeSync ? ` TRADELINKS cascade sync -> Inserted: ${tradelinksCascadeSync.inserted}, Updated: ${tradelinksCascadeSync.updated}, Inserted on missing update: ${tradelinksCascadeSync.insertedOnMissingUpdate}, Skipped: ${tradelinksCascadeSync.skipped}.` : ''} No LastRunAt found.`
+          ? `Sync complete for ${tableName}. Inserted: ${rowSync.inserted}, Updated: ${rowSync.updated}, Inserted on missing update: ${rowSync.insertedOnMissingUpdate}, Skipped: ${rowSync.skipped}.${tableName === 'TPIDS' && tradingPartnerSync ? ` TradingPartner pre-sync -> Inserted: ${tradingPartnerSync.inserted}, Updated: ${tradingPartnerSync.updated}, Inserted on missing update: ${tradingPartnerSync.insertedOnMissingUpdate}, Skipped: ${tradingPartnerSync.skipped}.` : ''}${tableName === 'TradingPartner' && tpidsCascadeSync ? ` TPIDS cascade sync -> Inserted: ${tpidsCascadeSync.inserted}, Updated: ${tpidsCascadeSync.updated}, Inserted on missing update: ${tpidsCascadeSync.insertedOnMissingUpdate}, Skipped: ${tpidsCascadeSync.skipped}.` : ''}${tableName === 'TradingPartner' && tpidsDirectSync ? ` TPIDS direct sync -> Inserted: ${tpidsDirectSync.inserted}, Updated: ${tpidsDirectSync.updated}, Inserted on missing update: ${tpidsDirectSync.insertedOnMissingUpdate}, Skipped: ${tpidsDirectSync.skipped}.` : ''}${tableName === 'TradingPartner' && tradelinksCascadeSync ? ` TRADELINKS cascade sync -> Inserted: ${tradelinksCascadeSync.inserted}, Updated: ${tradelinksCascadeSync.updated}, Inserted on missing update: ${tradelinksCascadeSync.insertedOnMissingUpdate}, Skipped: ${tradelinksCascadeSync.skipped}.` : ''}${tableName === 'TradingPartner' && tradelinksDirectSync ? ` TRADELINKS direct sync -> Inserted: ${tradelinksDirectSync.inserted}, Updated: ${tradelinksDirectSync.updated}, Inserted on missing update: ${tradelinksDirectSync.insertedOnMissingUpdate}, Skipped: ${tradelinksDirectSync.skipped}.` : ''} LastRunAt: ${lastRunAt}`
+          : `Sync complete for ${tableName}. Inserted: ${rowSync.inserted}, Updated: ${rowSync.updated}, Inserted on missing update: ${rowSync.insertedOnMissingUpdate}, Skipped: ${rowSync.skipped}.${tableName === 'TPIDS' && tradingPartnerSync ? ` TradingPartner pre-sync -> Inserted: ${tradingPartnerSync.inserted}, Updated: ${tradingPartnerSync.updated}, Inserted on missing update: ${tradingPartnerSync.insertedOnMissingUpdate}, Skipped: ${tradingPartnerSync.skipped}.` : ''}${tableName === 'TradingPartner' && tpidsCascadeSync ? ` TPIDS cascade sync -> Inserted: ${tpidsCascadeSync.inserted}, Updated: ${tpidsCascadeSync.updated}, Inserted on missing update: ${tpidsCascadeSync.insertedOnMissingUpdate}, Skipped: ${tpidsCascadeSync.skipped}.` : ''}${tableName === 'TradingPartner' && tpidsDirectSync ? ` TPIDS direct sync -> Inserted: ${tpidsDirectSync.inserted}, Updated: ${tpidsDirectSync.updated}, Inserted on missing update: ${tpidsDirectSync.insertedOnMissingUpdate}, Skipped: ${tpidsDirectSync.skipped}.` : ''}${tableName === 'TradingPartner' && tradelinksCascadeSync ? ` TRADELINKS cascade sync -> Inserted: ${tradelinksCascadeSync.inserted}, Updated: ${tradelinksCascadeSync.updated}, Inserted on missing update: ${tradelinksCascadeSync.insertedOnMissingUpdate}, Skipped: ${tradelinksCascadeSync.skipped}.` : ''}${tableName === 'TradingPartner' && tradelinksDirectSync ? ` TRADELINKS direct sync -> Inserted: ${tradelinksDirectSync.inserted}, Updated: ${tradelinksDirectSync.updated}, Inserted on missing update: ${tradelinksDirectSync.insertedOnMissingUpdate}, Skipped: ${tradelinksDirectSync.skipped}.` : ''} No LastRunAt found.`
       };
     }
   );

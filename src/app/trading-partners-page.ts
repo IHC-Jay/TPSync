@@ -219,6 +219,7 @@ export class TradingPartnersPageComponent {
     }
 
     this.isSyncing = true;
+    const clickStartedAt = performance.now();
     try {
       const payload = await firstValueFrom(
         this.http
@@ -246,7 +247,7 @@ export class TradingPartnersPageComponent {
           ? `Copied ${payload?.copiedEntries ?? 0}. LastRunAt (${this.selectedTable}): ${payload.lastRunAt}`
           : `Copied ${payload?.copiedEntries ?? 0}. LastRunAt (${this.selectedTable}): not found`;
 
-      this.showSyncSummaryPopup(payload);
+      this.showSyncSummaryPopup(payload, Math.round(performance.now() - clickStartedAt));
 
       this.lastRunByTable[this.selectedTable] = payload?.lastRunAt ?? null;
     } catch (error) {
@@ -273,19 +274,42 @@ export class TradingPartnersPageComponent {
     }
   }
 
-  private showSyncSummaryPopup(payload: any): void {
+  private showSyncSummaryPopup(payload: any, clickToPopupMs?: number): void {
     const rowSummary = this.formatSummaryLine(this.selectedTable, payload);
     const tradingPartnerSummary = this.formatSummaryLine('TradingPartner', payload?.tradingPartnerSync);
     const tpidsSummary = this.formatSummaryLine('TPIDS', payload?.tpidsCascadeSync);
+    const tpidsDirectSummary = this.formatSummaryLine('TPIDS direct sync', payload?.tpidsDirectSync);
     const tradelinksSummary = this.formatSummaryLine('TRADELINKS', payload?.tradelinksCascadeSync);
+    const tradelinksDirectSummary = this.formatSummaryLine('TRADELINKS direct sync', payload?.tradelinksDirectSync);
+
+    const stageDurations = payload?.stageDurationsMs && typeof payload.stageDurationsMs === 'object'
+      ? payload.stageDurationsMs
+      : {};
+    const stageLines = Object.entries(stageDurations).map(([key, value]) => {
+      const seconds = Math.round(Number(value) / 1000);
+      return `${key}: ${seconds}s`;
+    });
+
+    const backendTotalLine = Number.isFinite(Number(payload?.totalSyncDurationMs))
+      ? `Backend total: ${Math.round(Number(payload.totalSyncDurationMs) / 1000)}s`
+      : 'Backend total: n/a';
+    const clientTotalLine = Number.isFinite(Number(clickToPopupMs))
+      ? `Click to popup total: ${Math.round(Number(clickToPopupMs) / 1000)}s`
+      : 'Click to popup total: n/a';
 
     const lines = [
       'Sync Completed',
       '',
+      backendTotalLine,
+      clientTotalLine,
+      ...stageLines,
+      '',
       rowSummary,
       tradingPartnerSummary,
       tpidsSummary,
-      tradelinksSummary
+      tpidsDirectSummary,
+      tradelinksSummary,
+      tradelinksDirectSummary
     ];
 
     this.syncPopupLines = lines;
@@ -302,7 +326,14 @@ export class TradingPartnersPageComponent {
       return `${label}: no summary`;
     }
 
-    return `${label}: processed ${summary?.processed ?? 0}, inserted ${summary?.inserted ?? 0}, updated ${summary?.updated ?? 0}, skipped ${summary?.skipped ?? 0}`;
+    const durationText = Number.isFinite(Number(summary?.durationMs))
+      ? `, time ${Math.round(Number(summary.durationMs) / 1000)}s`
+      : '';
+    const errorText = Number.isFinite(Number(summary?.errorCount)) && Number(summary.errorCount) > 0
+      ? `, errors ${Number(summary.errorCount)}`
+      : '';
+
+    return `${label}: processed ${summary?.processed ?? 0}, inserted ${summary?.inserted ?? 0}, updated ${summary?.updated ?? 0}, skipped ${summary?.skipped ?? 0}${errorText}${durationText}`;
   }
 
   private async loadTable(table: TableKey): Promise<void> {

@@ -164,8 +164,15 @@ function getDestinationIdByColumn(iris, tableName, keyColumn, keyValue) {
 }
 
 function buildInsertSql(tableName, row) {
-  const columns = Object.keys(row).filter((column) => column !== 'ID' && !column.startsWith('__'));
-  const values = columns.map((column) => toSqlLiteral(row[column]));
+  const rowForInsert = { ...row };
+
+  // Special case: all TRADELINKS inserts must force Routing to BitBucket.
+  if (tableName === 'IHC_TPManage.TRADELINKS') {
+    rowForInsert.Routing = 'BitBucket';
+  }
+
+  const columns = Object.keys(rowForInsert).filter((column) => column !== 'ID' && !column.startsWith('__'));
+  const values = columns.map((column) => toSqlLiteral(rowForInsert[column]));
   return `INSERT INTO ${tableName} (${columns.join(', ')}) VALUES (${values.join(', ')})`;
 }
 
@@ -654,9 +661,11 @@ async function syncRowsByTable({
   sourceParentKeyColumn,
   sourceParentIds,
   sourceWhereClause,
+  skipUpsertKeys,
   logSourceRows,
   requestId
 }) {
+  const startedAt = Date.now();
   const config = TABLE_SYNC_CONFIG[tableName];
   if (!config) {
     throw new Error(`Unsupported table for sync: ${tableName}`);
@@ -717,6 +726,12 @@ async function syncRowsByTable({
   let updated = 0;
   let insertedOnMissingUpdate = 0;
   let skipped = 0;
+  let errorCount = 0;
+  const errorSamples = [];
+  const upsertKeySet = new Set();
+  const skipKeySet = Array.isArray(skipUpsertKeys)
+    ? new Set(skipUpsertKeys.map((key) => String(key)))
+    : null;
 
   for (const row of rows) {
     const candidateRow = typeof transformRow === 'function' ? await transformRow({ ...row }) : row;
@@ -731,65 +746,94 @@ async function syncRowsByTable({
       continue;
     }
 
-    const matchType = typeof candidateRow.__syncMatch === 'string' ? candidateRow.__syncMatch : 'none';
+    const keyText = String(keyValue);
+    if (skipKeySet && skipKeySet.has(keyText)) {
+      skipped += 1;
+      continue;
+    }
 
-    if (ignoreSinceLastRunAt) {
-      const exists = destinationRowExists(destinationIris, config.tableName, config.keyColumn, keyValue);
-      if (exists) {
-        const updateSql = buildUpdateSql(config.tableName, config.keyColumn, candidateRow);
-        if (updateSql) {
-          runNonQuery(destinationIris, updateSql);
-          updated += 1;
+    upsertKeySet.add(keyText);
+
+    try {
+      const matchType = typeof candidateRow.__syncMatch === 'string' ? candidateRow.__syncMatch : 'none';
+
+      if (ignoreSinceLastRunAt) {
+        const exists = destinationRowExists(destinationIris, config.tableName, config.keyColumn, keyValue);
+        if (exists) {
+          const updateSql = buildUpdateSql(config.tableName, config.keyColumn, candidateRow);
+          if (updateSql) {
+            runNonQuery(destinationIris, updateSql);
+            updated += 1;
+          } else {
+            skipped += 1;
+          }
         } else {
-          skipped += 1;
+          const insertSql = buildInsertSql(config.tableName, candidateRow);
+          runNonQuery(destinationIris, insertSql);
+          inserted += 1;
         }
-      } else {
+        continue;
+      }
+
+      if (matchType === 'created') {
         const insertSql = buildInsertSql(config.tableName, candidateRow);
         runNonQuery(destinationIris, insertSql);
         inserted += 1;
+        continue;
       }
-      continue;
-    }
 
-    if (matchType === 'created') {
+      if (matchType === 'lastmod' || matchType === 'both') {
+        const exists = destinationRowExists(destinationIris, config.tableName, config.keyColumn, keyValue);
+        if (exists) {
+          const updateSql = buildUpdateSql(config.tableName, config.keyColumn, candidateRow);
+          if (updateSql) {
+            runNonQuery(destinationIris, updateSql);
+            updated += 1;
+          } else {
+            skipped += 1;
+          }
+        } else {
+          const insertSql = buildInsertSql(config.tableName, candidateRow);
+          runNonQuery(destinationIris, insertSql);
+          insertedOnMissingUpdate += 1;
+        }
+        continue;
+      }
+
+      // No baseline match metadata available. Default to insert for initial sync cases.
       const insertSql = buildInsertSql(config.tableName, candidateRow);
       runNonQuery(destinationIris, insertSql);
       inserted += 1;
-      continue;
-    }
-
-    if (matchType === 'lastmod' || matchType === 'both') {
-      const exists = destinationRowExists(destinationIris, config.tableName, config.keyColumn, keyValue);
-      if (exists) {
-        const updateSql = buildUpdateSql(config.tableName, config.keyColumn, candidateRow);
-        if (updateSql) {
-          runNonQuery(destinationIris, updateSql);
-          updated += 1;
-        } else {
-          skipped += 1;
-        }
-      } else {
-        const insertSql = buildInsertSql(config.tableName, candidateRow);
-        runNonQuery(destinationIris, insertSql);
-        insertedOnMissingUpdate += 1;
+    } catch (error) {
+      errorCount += 1;
+      const message = error instanceof Error ? error.message : String(error);
+      if (errorSamples.length < 10) {
+        errorSamples.push({
+          key: keyText,
+          message
+        });
       }
-      continue;
+      console.warn('[FLOW] Row sync operation failed', {
+        tableName,
+        keyColumn: config.keyColumn,
+        keyValue: keyText,
+        message
+      });
     }
-
-    // No baseline match metadata available. Default to insert for initial sync cases.
-    const insertSql = buildInsertSql(config.tableName, candidateRow);
-    runNonQuery(destinationIris, insertSql);
-    inserted += 1;
   }
 
   return {
     sourceSql,
     destinationHasRows,
+    durationMs: Date.now() - startedAt,
     processed: rows.length,
     inserted,
     updated,
     insertedOnMissingUpdate,
-    skipped
+    skipped,
+    errorCount,
+    errorSamples,
+    upsertKeys: Array.from(upsertKeySet)
   };
 }
 
@@ -802,6 +846,7 @@ async function syncTradingPartnersForTpids({
   connectionInfo,
   ignoreSinceLastRunAt
 }) {
+  const startedAt = Date.now();
   const tableName = 'IHC_TPManage.TradingPartner';
   const effectiveSinceLastRunAt = ignoreSinceLastRunAt ? undefined : sinceLastRunAt;
   const { whereClause, sqlLocalTimestamp } = buildSinceFilter(effectiveSinceLastRunAt, timezoneOffsetMinutes);
@@ -822,6 +867,8 @@ async function syncTradingPartnersForTpids({
   let updated = 0;
   let insertedOnMissingUpdate = 0;
   let skipped = 0;
+  let errorCount = 0;
+  const errorSamples = [];
 
   for (const row of rows) {
     const sourceId = row.ID;
@@ -834,40 +881,58 @@ async function syncTradingPartnersForTpids({
       continue;
     }
 
-    const matchType = typeof row.__syncMatch === 'string' ? row.__syncMatch : 'none';
-    let destinationId = getDestinationIdByColumn(destinationIris, tableName, 'Name', sourceName);
+    try {
+      const matchType = typeof row.__syncMatch === 'string' ? row.__syncMatch : 'none';
+      let destinationId = getDestinationIdByColumn(destinationIris, tableName, 'Name', sourceName);
 
-    if (destinationId != null) {
-      const updateSql = buildUpdateSql(tableName, 'Name', row);
-      if (updateSql) {
-        runNonQuery(destinationIris, updateSql);
-        updated += 1;
+      if (destinationId != null) {
+        const updateSql = buildUpdateSql(tableName, 'Name', row);
+        if (updateSql) {
+          runNonQuery(destinationIris, updateSql);
+          updated += 1;
+        } else {
+          skipped += 1;
+        }
       } else {
-        skipped += 1;
+        const insertSql = buildInsertSql(tableName, row);
+        runNonQuery(destinationIris, insertSql);
+        destinationId = getDestinationIdByColumn(destinationIris, tableName, 'Name', sourceName);
+        if (matchType === 'lastmod' || matchType === 'both') {
+          insertedOnMissingUpdate += 1;
+        } else {
+          inserted += 1;
+        }
       }
-    } else {
-      const insertSql = buildInsertSql(tableName, row);
-      runNonQuery(destinationIris, insertSql);
-      destinationId = getDestinationIdByColumn(destinationIris, tableName, 'Name', sourceName);
-      if (matchType === 'lastmod' || matchType === 'both') {
-        insertedOnMissingUpdate += 1;
-      } else {
-        inserted += 1;
-      }
-    }
 
-    if (sourceId != null && destinationId != null) {
-      sourceToDestinationIdMap[String(sourceId)] = destinationId;
+      if (sourceId != null && destinationId != null) {
+        sourceToDestinationIdMap[String(sourceId)] = destinationId;
+      }
+    } catch (error) {
+      errorCount += 1;
+      const message = error instanceof Error ? error.message : String(error);
+      if (errorSamples.length < 10) {
+        errorSamples.push({
+          key: String(sourceName),
+          message
+        });
+      }
+      console.warn('[FLOW] TradingPartner sync operation failed', {
+        key: sourceName,
+        message
+      });
     }
   }
 
   return {
     sourceSql,
+    durationMs: Date.now() - startedAt,
     processed: rows.length,
     inserted,
     updated,
     insertedOnMissingUpdate,
     skipped,
+    errorCount,
+    errorSamples,
     sourceToDestinationIdMap,
     sourceTradingPartnerIds
   };
